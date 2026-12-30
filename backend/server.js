@@ -3,20 +3,22 @@ require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const mongoose = require('mongoose');
-const User = require('./models/User');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
-const verifyToken = require('./middleware/authMiddleware');
 const multer = require('multer');
-const Resume = require('./models/Resume');
 const pdfParse = require('pdf-parse');
 const fs = require('fs');
 const { GoogleGenAI } = require('@google/genai');
-const genAI = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-const rateLimiter = require('./middleware/rateLimiter');
-const app = express();
+
+const User = require('./models/User');
+const Resume = require('./models/Resume');
 const Interview = require('./models/Interview');
+const verifyToken = require('./middleware/authMiddleware');
+const rateLimiter = require('./middleware/rateLimiter');
 const { addJob, getJobStatus } = require('./jobQueue');
+
+const genAI = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+const app = express();
 
 const storage = multer.diskStorage({
     destination: (req, file, cb) => {
@@ -37,31 +39,50 @@ mongoose.connect(process.env.MONGO_URI)
   .then(() => console.log('MongoDB connected!'))
   .catch((err) => console.log('MongoDB connection error:', err));
 
-app.get('/', (req, res) => {
-    res.send('server is running...');
-})
+// ---------- Gemini helper ----------
+function withTimeout(promise, ms) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('Gemini request timed out')), ms)
+    )
+  ]);
+}
+
 async function generateWithRetry(prompt, retries = 3) {
-  const models = ["gemini-flash-latest", "gemini-3.8-flash"];
-  
+  const models = ["gemini-flash-lite-latest", "gemini-flash-latest"];
+
   for (let m = 0; m < models.length; m++) {
+    const isLastModel = m === models.length - 1;
+
     for (let i = 0; i < retries; i++) {
       try {
-        const result = await genAI.models.generateContent({
-          model: models[m],
-          contents: prompt
-        });
+        const result = await withTimeout(
+          genAI.models.generateContent({
+            model: models[m],
+            contents: prompt
+          }),
+          45000
+        );
         return result.text;
       } catch (err) {
-        if (i === retries - 1 && m === models.length - 1) throw err;
-        if (i === retries - 1) break;
-        const waitTime = Math.pow(2, i) * 1000;
-        await new Promise(resolve => setTimeout(resolve, waitTime));
+        const isBusy = err.status === 503;
+
+        if (!isBusy) {
+          if (isLastModel) throw err;
+          break;
+        }
+        if (i === retries - 1) {
+          if (isLastModel) throw err;
+          break;
+        }
+        await new Promise(resolve => setTimeout(resolve, Math.pow(2, i) * 1000));
       }
     }
   }
 }
 
-// SIGNUP ROUTE
+// ---------- SIGNUP ----------
 app.post('/api/signup', async (req, res) => {
     try {
         const { name, email, password } = req.body;
@@ -70,17 +91,17 @@ app.post('/api/signup', async (req, res) => {
         const newUser = new User({ name, email, password: hashedPassword });
         await newUser.save();
 
-        res.status(201).json({ 
-            message: 'signup successful', 
-            user: { name: newUser.name, email: newUser.email } 
+        res.status(201).json({
+            message: 'signup successful',
+            user: { name: newUser.name, email: newUser.email }
         });
     } catch (err) {
         console.log(err);
         res.status(500).json({ message: 'Signup failed', error: err.message });
     }
-})
+});
 
-// LOGIN ROUTE
+// ---------- LOGIN ----------
 app.post('/api/login', async (req, res) => {
     try {
         const { email, password } = req.body;
@@ -96,27 +117,26 @@ app.post('/api/login', async (req, res) => {
         }
 
         const token = jwt.sign(
-            { userId: user._id, email: user.email }, 
-            process.env.JWT_SECRET, 
+            { userId: user._id, email: user.email },
+            process.env.JWT_SECRET,
             { expiresIn: '1h' }
         );
 
-        res.status(200).json({ 
-            message: 'Login successful', 
-            token, 
-            user: { name: user.name, email: user.email } 
+        res.status(200).json({
+            message: 'Login successful',
+            token,
+            user: { name: user.name, email: user.email }
         });
-
     } catch (err) {
         console.log(err);
         res.status(500).json({ message: 'Login failed', error: err.message });
     }
-})
+});
 
-// DASHBOARD ROUTE (protected)
+// ---------- DASHBOARD (protected) ----------
 app.get('/api/dashboard', verifyToken, async (req, res) => {
   try {
-    res.json({ 
+    res.json({
       message: `Welcome to your dashboard, ${req.user.email}!`,
       stats: {
         interviewsCompleted: 0,
@@ -128,31 +148,32 @@ app.get('/api/dashboard', verifyToken, async (req, res) => {
   }
 });
 
-// RESUME UPLOAD ROUTE
+// ---------- RESUME UPLOAD ----------
 app.post('/api/upload-resume', verifyToken, upload.single('resume'), async (req, res) => {
-    try{
+    try {
         const filePath = `uploads/${req.file.filename}`;
         const fileBuffer = fs.readFileSync(filePath);
         const pdfData = await pdfParse(fileBuffer);
-        
+
         const newResume = new Resume({
             user: req.user.userId,
             filename: req.file.filename,
             extractedText: pdfData.text
         });
         await newResume.save();
-    
-  
-  res.json({ 
-    message: 'Resume uploaded successfully!',
-    textPreview: pdfData.text.substring(0, 200)
-  });
-}
-catch (err) {
-    console.log(err);
-    res.status(500).json({ message: 'Resume upload failed', error: err.message });
-}
+
+        res.json({
+            message: 'Resume uploaded successfully!',
+            resumeId: newResume._id,
+            textPreview: pdfData.text.substring(0, 200)
+        });
+    } catch (err) {
+        console.log(err);
+        res.status(500).json({ message: 'Resume upload failed', error: err.message });
+    }
 });
+
+// ---------- RESUME LIST (sirf logged-in user ke) ----------
 app.get('/api/resumes', verifyToken, async (req, res) => {
   try {
     const resumes = await Resume.find({
@@ -169,12 +190,12 @@ app.get('/api/resumes', verifyToken, async (req, res) => {
   }
 });
 
-// RESUME ANALYSIS ROUTE
+// ---------- RESUME ANALYSIS ----------
 app.post('/api/analyze-resume/:resumeId', verifyToken, rateLimiter(5, 0.017), async (req, res) => {
   try {
     const resume = await Resume.findById(req.params.resumeId);
-    
-    if (!resume) {
+
+    if (!resume || resume.user.toString() !== req.user.userId) {
       return res.status(404).json({ message: 'Resume not found' });
     }
 
@@ -194,22 +215,22 @@ ${resume.extractedText}`;
 
     const analysisText = await generateWithRetry(prompt);
 
-    res.json({ 
+    res.json({
       message: 'Analysis complete',
-      analysis: analysisText 
+      analysis: analysisText
     });
-
   } catch (err) {
     console.log(err);
     res.status(500).json({ message: 'Analysis failed', error: err.message });
   }
 });
 
-// INTERVIEW START ROUTE
-app.post('/api/interview/start/:resumeId', verifyToken, async (req, res) => {
+// ---------- INTERVIEW START ----------
+app.post('/api/interview/start/:resumeId', verifyToken, rateLimiter(5, 0.017), async (req, res) => {
   try {
     const resume = await Resume.findById(req.params.resumeId);
-    if (!resume) {
+
+    if (!resume || resume.user.toString() !== req.user.userId) {
       return res.status(404).json({ message: 'Resume not found' });
     }
 
@@ -228,32 +249,36 @@ ${resume.extractedText}`;
     });
     await newInterview.save();
 
-    res.json({ 
+    res.json({
       message: 'Interview started',
       interviewId: newInterview._id,
       question: questionText
     });
-
   } catch (err) {
     console.log(err);
     res.status(500).json({ message: 'Failed to start interview', error: err.message });
   }
 });
 
-// INTERVIEW ANSWER ROUTE
-app.post('/api/interview/answer/:interviewId', verifyToken, async (req, res) => {
+// ---------- INTERVIEW ANSWER ----------
+app.post('/api/interview/answer/:interviewId', verifyToken, rateLimiter(10, 0.05), async (req, res) => {
   try {
     const { answer } = req.body;
+
+    if (!answer || !answer.trim()) {
+      return res.status(400).json({ message: 'Answer cannot be empty' });
+    }
+
     const interview = await Interview.findById(req.params.interviewId);
 
-    if (!interview) {
+    if (!interview || interview.user.toString() !== req.user.userId) {
       return res.status(404).json({ message: 'Interview not found' });
     }
 
     const lastQuestionIndex = interview.questions.length - 1;
     const currentQuestion = interview.questions[lastQuestionIndex].question;
 
-    const evaluationPrompt = `You are an interviewer evaluating a candidate's answer. 
+    const evaluationPrompt = `You are an interviewer evaluating a candidate's answer.
 
 Question asked: ${currentQuestion}
 Candidate's answer: ${answer}
@@ -266,20 +291,22 @@ Provide brief, constructive feedback (2-3 sentences) on this answer.`;
     interview.questions[lastQuestionIndex].feedback = feedbackText;
     await interview.save();
 
-    res.json({ 
+    res.json({
       message: 'Answer evaluated',
       feedback: feedbackText
     });
-
   } catch (err) {
     console.log(err);
     res.status(500).json({ message: 'Failed to evaluate answer', error: err.message });
   }
 });
-app.post('/api/interview/start-queued/:resumeId', verifyToken, async (req, res) => {
+
+// ---------- INTERVIEW START (job queue version) ----------
+app.post('/api/interview/start-queued/:resumeId', verifyToken, rateLimiter(5, 0.017), async (req, res) => {
   try {
     const resume = await Resume.findById(req.params.resumeId);
-    if (!resume) {
+
+    if (!resume || resume.user.toString() !== req.user.userId) {
       return res.status(404).json({ message: 'Resume not found' });
     }
 
@@ -304,12 +331,12 @@ ${resume.extractedText}`;
 
     addJob(jobId, jobFunction);
 
-    res.json({ 
+    res.json({
       message: 'Interview request queued! Check status using jobId.',
-      jobId 
+      jobId
     });
-
   } catch (err) {
+    console.log(err);
     res.status(500).json({ message: 'Failed to queue interview', error: err.message });
   }
 });
@@ -321,6 +348,5 @@ app.get('/api/job-status/:jobId', verifyToken, (req, res) => {
 
 app.listen(PORT, () => {
     console.log(`server is running on http://localhost:${PORT}`);
+    console.log('API Key loaded:', process.env.GEMINI_API_KEY ? 'Yes' : 'No');
 });
-
-console.log('API Key loaded:', process.env.GEMINI_API_KEY ? 'Yes' : 'No');
